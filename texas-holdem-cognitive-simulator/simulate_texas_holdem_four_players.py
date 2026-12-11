@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import itertools
 import os
 from dataclasses import dataclass
@@ -664,6 +665,9 @@ def observe_action(player_memory, actor: int, action: str, is_bluff: bool, stren
             memory["foldable"][actor] += 0.8
         elif action in ["call", "raise", "allin"]:
             memory["sticky"][actor] += 0.55
+        if memory.get("subjective_regret_only"):
+            # Bluff intent and private strength are not public betting cues.
+            continue
         if is_bluff:
             memory["bluffish"][actor] += 0.7
         elif aggressive_action and strength >= 0.66:
@@ -766,24 +770,13 @@ def update_action_outcomes(
             ))
 
     if len(community) >= 5:
-        live_scores = {
-            i: best_hand(hole_cards[i] + community)
-            for i in range(len(PLAYERS))
-            if not folded[i]
-        }
-        best_live_score = max(live_scores.values()) if live_scores else None
         for player, did_fold in enumerate(folded):
-            if not did_fold:
+            if not did_fold or not hole_cards[player] or player_memory[player].get("subjective_regret_only"):
                 continue
-            hypothetical_score = best_hand(hole_cards[player] + community)
+            # A player may notice their own draw on a public board, but does
+            # not get opponents' mucked cards or guaranteed alternative wins.
             hypothetical_strength = estimate_strength(hole_cards[player], community)
-            missed_strong_hand = hypothetical_strength > 0.84
-            would_have_contended = (
-                best_live_score is not None
-                and hypothetical_score >= best_live_score
-                and hypothetical_strength > 0.78
-            )
-            if missed_strong_hand or would_have_contended:
+            if hypothetical_strength > 0.84:
                 player_memory[player]["regret_bias"] = min(
                     1.0,
                     player_memory[player]["regret_bias"] + 0.32,
@@ -1066,6 +1059,9 @@ def decide_action(
     leader_gap_ratio: float = 0.0,
     targets_chip_leader: bool = False,
     leader_targeting_style: str = "none",
+    forced_family: str | None = None,
+    decision_id: int | None = None,
+    raise_allowed: bool = True,
 ) -> tuple[str, int, bool, dict]:
     if stack <= 0:
         return "allin", 0, False, {}
@@ -1073,6 +1069,8 @@ def decide_action(
     fatigue_level = float(np.clip((hand_number - 45) / 180, 0.0, 1.0))
     pot_odds = to_call / max(pot + to_call, 1)
     strength_noise = config.temperature * (1.0 + 0.55 * fatigue_level) + 0.025 * fatigue_level
+    if player_memory[player_index].get("subjective_regret_only"):
+        strength_noise = 0.06 * (1.0 + 0.10 * fatigue_level)
     noisy_strength = float(np.clip(strength + rng.normal(0, strength_noise), 0, 1))
     pressure = max(0.0, to_call / max(stack + to_call, 1))
     call_looseness = config.call_looseness
@@ -1446,10 +1444,8 @@ def decide_action(
     allin_personality_push = config.name == "allin_lover" and noisy_strength > 0.72
     allow_allin = short_stack or premium_allin or allin_personality_push or high_confidence_win
 
-    values = {
-        "continue": continue_value,
-        "attack": attack_value,
-    }
+    # Keep the legacy rule policy intact; mask unsupported neural choices.
+    values = {"continue": continue_value, "attack": attack_value}
     if allow_allin:
         values["allin"] = allin_value
     if to_call > 0:
@@ -1461,7 +1457,11 @@ def decide_action(
     )
     deep_info = {}
     deep_controller = player_memory[player_index].get("deep_controller")
-    if deep_controller is not None:
+    legal_families = [
+        family for family in values
+        if family not in {"attack", "allin"} or (raise_allowed and stack > to_call)
+    ]
+    if deep_controller is not None and forced_family is None:
         deep_features = {
             "stage": stage,
             "strength": noisy_strength,
@@ -1482,21 +1482,23 @@ def decide_action(
             "revenge_pressure": revenge_pressure,
             "late_session_pressure": late_session_pressure,
             "high_confidence_win": high_confidence_win,
+            "_decision_id": -1 if decision_id is None else decision_id,
         }
         chosen_family, deep_info = deep_controller.choose(
             deep_features,
             values,
-            list(values),
+            legal_families,
             decision_temperature,
             deterministic=getattr(deep_controller, "evaluation_mode", False),
         )
     else:
-        chosen_family = softmax_choice(rng, values, temperature=decision_temperature)
+        chosen_family = forced_family or softmax_choice(rng, values, temperature=decision_temperature)
     stop_loss_override = (
         stop_loss_pressure >= stop_loss_override_threshold
         and noisy_strength < 0.60
         and not high_confidence_win
         and desperation_pressure < 0.65
+        and forced_family is None
     )
     if stop_loss_override:
         chosen_family = "fold" if to_call > 0 else "continue"
@@ -1515,6 +1517,10 @@ def decide_action(
         value_bet_pressure = float(np.clip(value_bet_pressure, 0.0, 1.0))
 
     info = {
+        "decision_id": -1 if decision_id is None else decision_id,
+        "legal_families": "|".join(legal_families),
+        "perceived_strength": noisy_strength,
+        "public_policy_observations": bool(player_memory[player_index].get("subjective_regret_only")),
         "cognitive_context": context,
         "chosen_family": chosen_family,
         "belief_fold": beliefs["fold"],
@@ -1632,6 +1638,110 @@ def commit(player, amount, stacks, contributions, round_bets):
     return paid
 
 
+def apply_betting_action(
+    action,
+    amount,
+    player,
+    stacks,
+    contributions,
+    round_bets,
+    folded,
+    current_bet,
+    last_full_raise,
+    big_blind,
+    raise_allowed=True,
+):
+    """Apply one legal no-limit Hold'em action.
+
+    ``amount`` is the amount the policy wants to put in now, not the final
+    total for the street.  The helper converts that request into a legal
+    payment and distinguishes a full raise from a short all-in raise.
+    """
+    if action in ["raise", "allin"] and not raise_allowed:
+        action = "call" if current_bet > round_bets[player] else "check"
+
+    paid = 0
+    raised = False
+    full_raise = False
+
+    if action == "fold":
+        folded[player] = True
+        return action, paid, current_bet, last_full_raise, raised, full_raise
+
+    to_call = max(0, current_bet - round_bets[player])
+
+    if action in ["check", "call"]:
+        paid = commit(player, min(to_call, stacks[player]), stacks, contributions, round_bets)
+        return action, paid, current_bet, last_full_raise, raised, full_raise
+
+    if action == "allin":
+        paid = commit(player, stacks[player], stacks, contributions, round_bets)
+        total_after = round_bets[player]
+        increment = total_after - current_bet
+        if increment > 0:
+            current_bet = total_after
+            raised = True
+            if increment >= last_full_raise:
+                last_full_raise = increment
+                full_raise = True
+        return action, paid, current_bet, last_full_raise, raised, full_raise
+
+    if action == "raise":
+        minimum_total = (
+            current_bet + last_full_raise if current_bet > 0 else big_blind
+        )
+        requested_payment = min(max(int(amount), 0), stacks[player])
+        total_after = round_bets[player] + requested_payment
+
+        if total_after < minimum_total:
+            if round_bets[player] + stacks[player] < minimum_total:
+                action = "allin"
+                paid = commit(player, stacks[player], stacks, contributions, round_bets)
+                total_after = round_bets[player]
+            else:
+                requested_payment = minimum_total - round_bets[player]
+                paid = commit(player, requested_payment, stacks, contributions, round_bets)
+                total_after = round_bets[player]
+        else:
+            paid = commit(player, requested_payment, stacks, contributions, round_bets)
+            total_after = round_bets[player]
+
+        increment = total_after - current_bet
+        if increment > 0:
+            current_bet = total_after
+            raised = True
+            if increment >= last_full_raise:
+                last_full_raise = increment
+                full_raise = True
+        return action, paid, current_bet, last_full_raise, raised, full_raise
+
+    raise ValueError(f"Unknown action: {action}")
+
+
+def refund_uncalled_excess(stacks, contributions, folded, round_bets):
+    """Return a live player's unmatched excess bet at the end of a street."""
+    live = [i for i in range(len(PLAYERS)) if not folded[i]]
+    if not live:
+        return 0
+
+    highest = max(round_bets[i] for i in live)
+    leaders = [i for i in live if round_bets[i] == highest]
+    if len(leaders) != 1:
+        return 0
+
+    leader = leaders[0]
+    opponent_bets = [round_bets[i] for i in live if i != leader]
+    second_highest = max(opponent_bets, default=0)
+    excess = max(0, highest - second_highest)
+    if excess <= 0:
+        return 0
+
+    stacks[leader] += excess
+    contributions[leader] -= excess
+    round_bets[leader] -= excess
+    return excess
+
+
 def next_active_seat(start_index: int, stacks: list[int], excluded: set[int] | None = None) -> int | None:
     excluded = excluded or set()
     n_players = len(stacks)
@@ -1655,15 +1765,20 @@ def betting_round(
     action_records,
     hand_number,
     player_memory,
+    decision_state=None,
+    replay_actions=None,
 ):
+    decision_state = decision_state if decision_state is not None else {"next_id": 0}
+    replay_actions = replay_actions or {}
     n_players = len(PLAYERS)
     round_bets = [0] * n_players
     current_bet = 0
     need_action = {i for i in range(n_players) if not folded[i] and stacks[i] > 0}
     cursor = start_index
     steps = 0
-    raises_this_round = 0
-    max_raises = 4
+    last_full_raise = big_blind
+    acted_this_round = set()
+    raise_blocked = set()
 
     while need_action and len([i for i in range(n_players) if not folded[i]]) > 1 and steps < 200:
         player = cursor % n_players
@@ -1674,6 +1789,7 @@ def betting_round(
             continue
 
         to_call = max(0, current_bet - round_bets[player])
+        raise_allowed = player not in raise_blocked
         pot = sum(contributions)
         strength = estimate_strength(hole_cards[player], community)
         aggression_belief = opponent_aggression_belief(player_memory, player, folded)
@@ -1712,35 +1828,32 @@ def betting_round(
             leader_info["leader_gap_ratio"],
             leader_info["targets_chip_leader"],
             leader_info["leader_targeting_style"],
+            forced_family=replay_actions.get(decision_state["next_id"]),
+            decision_id=decision_state["next_id"],
+            raise_allowed=raise_allowed,
         )
-        if action == "raise" and raises_this_round >= max_raises:
-            action = "call" if to_call > 0 else "check"
-            amount = to_call
+        requested_action = action
+        action, paid, current_bet, last_full_raise, raised, full_raise = apply_betting_action(
+            action,
+            amount,
+            player,
+            stacks,
+            contributions,
+            round_bets,
+            folded,
+            current_bet,
+            last_full_raise,
+            big_blind,
+            raise_allowed,
+        )
+        if action != requested_action and requested_action in ["raise", "allin"]:
             is_bluff = False
-
-        paid = 0
-        raised = False
-
-        if action == "fold":
-            folded[player] = True
-        elif action in ["check", "call"]:
-            paid = commit(player, to_call, stacks, contributions, round_bets)
-        elif action == "raise":
-            paid = commit(player, amount, stacks, contributions, round_bets)
-            if round_bets[player] > current_bet:
-                current_bet = round_bets[player]
-                raised = True
-                raises_this_round += 1
-        elif action == "allin":
-            paid = commit(player, stacks[player], stacks, contributions, round_bets)
-            if round_bets[player] > current_bet:
-                current_bet = round_bets[player]
-                raised = True
-                raises_this_round += 1
+        acted_this_round.add(player)
 
         action_records.append(
             {
                 "hand": hand_number,
+                "decision_id": decision_state["next_id"],
                 "stage": stage,
                 "player": PLAYERS[player].name,
                 "player_label": PLAYERS[player].label,
@@ -1771,6 +1884,7 @@ def betting_round(
             }
         )
         observe_action(player_memory, player, action, is_bluff, strength)
+        decision_state["next_id"] += 1
 
         if folded[player] or stacks[player] <= 0:
             need_action.discard(player)
@@ -1778,11 +1892,16 @@ def betting_round(
             need_action.discard(player)
 
         if raised:
+            if full_raise:
+                raise_blocked.clear()
+            else:
+                raise_blocked.update(acted_this_round - {player})
             need_action = {
-                i
-                for i in range(n_players)
+                i for i in range(n_players)
                 if i != player and not folded[i] and stacks[i] > 0
             }
+
+    refund_uncalled_excess(stacks, contributions, folded, round_bets)
 
 
 def award_uncontested(stacks, contributions, folded):
@@ -1793,9 +1912,8 @@ def award_uncontested(stacks, contributions, folded):
     return []
 
 
-def distribute_side_pots(stacks, contributions, folded, hole_cards, community):
-    remaining = contributions[:]
-    winners_by_pot = []
+def distribute_side_pots(stacks, contributions, folded, hole_cards, community, dealer=0):
+    pot_entries = []
     levels = sorted(set(c for c in contributions if c > 0))
 
     previous = 0
@@ -1809,25 +1927,74 @@ def distribute_side_pots(stacks, contributions, folded, hole_cards, community):
             for i, c in enumerate(contributions)
             if c >= level and not folded[i]
         ]
+
+        if not eligible:
+            # A folded high contributor can leave a dead-money layer above
+            # every live player's contribution. That layer belongs to the
+            # highest lower pot that still has eligible live players.
+            if pot_entries:
+                pot_entries[-1]["pot"] += pot
+            previous = level
+            continue
+
         scores = {i: best_hand(hole_cards[i] + community) for i in eligible}
         best_score = max(scores.values())
         winners = [i for i, score in scores.items() if score == best_score]
+        pot_entries.append({
+            "pot": pot,
+            "winners": winners,
+            "best_score": best_score,
+        })
+        previous = level
+
+    winners_by_pot = []
+    for entry in pot_entries:
+        pot = entry["pot"]
+        winners = entry["winners"]
+        best_score = entry["best_score"]
         share = pot // len(winners)
         remainder = pot - share * len(winners)
         for winner in winners:
             stacks[winner] += share
         if remainder:
-            stacks[winners[0]] += remainder
+            odd_chip_winner = min(
+                winners,
+                key=lambda player: (player - dealer - 1) % len(PLAYERS),
+            )
+            stacks[odd_chip_winner] += remainder
         winners_by_pot.append((pot, winners, best_score))
-        previous = level
 
     return winners_by_pot
 
 
-def play_hand(rng, hand_number, dealer, stacks, player_memory):
+def play_hand(
+    rng,
+    hand_number,
+    dealer,
+    stacks,
+    player_memory,
+    replay_actions=None,
+):
+    replay_actions = replay_actions or {}
+    decision_state = {"next_id": 0}
     deck = new_deck(rng)
     n_players = len(PLAYERS)
-    hole_cards = [[deck.pop(), deck.pop()] for _ in range(n_players)]
+    if stacks[dealer] <= 0:
+        next_button = next_active_seat(dealer, stacks)
+        if next_button is None:
+            return [], [], stacks
+        dealer = next_button
+
+    # Hold'em deals one card at a time clockwise, beginning left of the button.
+    hole_cards = [[] for _ in range(n_players)]
+    dealing_order = [
+        (dealer + offset) % n_players
+        for offset in range(1, n_players + 1)
+        if stacks[(dealer + offset) % n_players] > 0
+    ]
+    for _ in range(2):
+        for player in dealing_order:
+            hole_cards[player].append(deck.pop())
     community = []
     contributions = [0] * n_players
     folded = [stacks[i] <= 0 for i in range(n_players)]
@@ -1862,8 +2029,9 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
     need_action.update(i for i in range(n_players) if not folded[i] and stacks[i] > 0 and i not in [sb, bb])
     cursor = (bb + 1) % n_players
     steps = 0
-    raises_this_round = 0
-    max_raises = 5
+    last_full_raise = big_blind
+    acted_this_round = set()
+    raise_blocked = set()
 
     while need_action and len([i for i in range(n_players) if not folded[i]]) > 1 and steps < 200:
         player = cursor % n_players
@@ -1872,6 +2040,7 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
         if player not in need_action or folded[player] or stacks[player] <= 0:
             continue
         to_call = max(0, current_bet - round_bets[player])
+        raise_allowed = player not in raise_blocked
         pot = sum(contributions)
         strength = estimate_strength(hole_cards[player], community)
         aggression_belief = opponent_aggression_belief(player_memory, player, folded)
@@ -1910,33 +2079,32 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
             leader_info["leader_gap_ratio"],
             leader_info["targets_chip_leader"],
             leader_info["leader_targeting_style"],
+            forced_family=replay_actions.get(decision_state["next_id"]),
+            decision_id=decision_state["next_id"],
+            raise_allowed=raise_allowed,
         )
-        if action == "raise" and raises_this_round >= max_raises:
-            action = "call" if to_call > 0 else "check"
-            amount = to_call
+        requested_action = action
+        action, paid, current_bet, last_full_raise, raised, full_raise = apply_betting_action(
+            action,
+            amount,
+            player,
+            stacks,
+            contributions,
+            round_bets,
+            folded,
+            current_bet,
+            last_full_raise,
+            big_blind,
+            raise_allowed,
+        )
+        if action != requested_action and requested_action in ["raise", "allin"]:
             is_bluff = False
-        paid = 0
-        raised = False
-        if action == "fold":
-            folded[player] = True
-        elif action in ["check", "call"]:
-            paid = commit(player, to_call, stacks, contributions, round_bets)
-        elif action == "raise":
-            paid = commit(player, amount, stacks, contributions, round_bets)
-            if round_bets[player] > current_bet:
-                current_bet = round_bets[player]
-                raised = True
-                raises_this_round += 1
-        elif action == "allin":
-            paid = commit(player, stacks[player], stacks, contributions, round_bets)
-            if round_bets[player] > current_bet:
-                current_bet = round_bets[player]
-                raised = True
-                raises_this_round += 1
+        acted_this_round.add(player)
 
         action_records.append(
             {
                 "hand": hand_number,
+                "decision_id": decision_state["next_id"],
                 "stage": "preflop",
                 "player": PLAYERS[player].name,
                 "player_label": PLAYERS[player].label,
@@ -1967,13 +2135,23 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
             }
         )
         observe_action(player_memory, player, action, is_bluff, strength)
+        decision_state["next_id"] += 1
 
         if folded[player] or stacks[player] <= 0:
             need_action.discard(player)
         elif round_bets[player] >= current_bet:
             need_action.discard(player)
         if raised:
-            need_action = {i for i in range(n_players) if i != player and not folded[i] and stacks[i] > 0}
+            if full_raise:
+                raise_blocked.clear()
+            else:
+                raise_blocked.update(acted_this_round - {player})
+            need_action = {
+                i for i in range(n_players)
+                if i != player and not folded[i] and stacks[i] > 0
+            }
+
+    refund_uncalled_excess(stacks, contributions, folded, round_bets)
 
     stages = [
         ("flop", 3),
@@ -1984,6 +2162,7 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
     for stage, n_cards in stages:
         if len([i for i in range(n_players) if not folded[i]]) <= 1:
             break
+        deck.pop()  # burn one card before every flop, turn, and river
         for _ in range(n_cards):
             community.append(deck.pop())
         if len([i for i in range(n_players) if not folded[i] and stacks[i] > 0]) > 1:
@@ -2000,6 +2179,8 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
                 action_records,
                 hand_number,
                 player_memory,
+                decision_state,
+                replay_actions,
             )
 
     hand_records = []
@@ -2022,7 +2203,14 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
         if len(community) < 5:
             while len(community) < 5:
                 community.append(deck.pop())
-        pots = distribute_side_pots(stacks, contributions, folded, hole_cards, community)
+        pots = distribute_side_pots(
+            stacks,
+            contributions,
+            folded,
+            hole_cards,
+            community,
+            dealer,
+        )
         for pot, winners, score in pots:
             for winner in winners:
                 hand_records.append(
@@ -2050,6 +2238,105 @@ def play_hand(rng, hand_number, dealer, stacks, player_memory):
     return hand_records, action_records, stacks
 
 
+def counterfactual_hand_branches(
+    rng_state,
+    hand_number: int,
+    dealer: int,
+    hand_start_stacks: list[int],
+    actual_final_stacks: list[int],
+    player_memory: list[dict],
+    action_records: list[dict],
+    max_decisions: int = 6,
+    max_alternatives: int = 2,
+) -> list[dict]:
+    """Replay a few decision points on the same deal and random stream.
+
+    Lock the observed prefix; after the intervention use the rule policies,
+    not the original actions indexed by position in the now-divergent hand.
+    Results are retrospective diagnostics, never observations for the agent.
+    """
+    if not action_records:
+        return []
+
+    actual_plan = {
+        int(record["decision_id"]): record["chosen_family"]
+        for record in action_records
+    }
+    candidates = []
+    seen_players = set()
+    for record in action_records:
+        decision_id = int(record.get("decision_id", -1))
+        player_name = record.get("player")
+        legal = str(record.get("legal_families", "")).split("|")
+        alternatives = [
+            family for family in legal
+            if family and family not in {record["chosen_family"], action_family(record["action"])}
+        ]
+        if decision_id < 0 or not alternatives:
+            continue
+        # Cover personalities first, then allow a few additional branches.
+        priority = 0 if player_name not in seen_players else 1
+        candidates.append((priority, decision_id, record, alternatives))
+        seen_players.add(player_name)
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    actual_deltas = [
+        float(actual_final_stacks[i] - hand_start_stacks[i])
+        for i in range(len(actual_final_stacks))
+    ]
+    results = []
+    for _, decision_id, record, alternatives in candidates[:max_decisions]:
+        for alternative in alternatives[:max_alternatives]:
+            plan = {key: value for key, value in actual_plan.items() if key < decision_id}
+            plan[decision_id] = alternative
+            replay_rng = np.random.default_rng()
+            replay_rng.bit_generator.state = copy.deepcopy(rng_state)
+            replay_memory = copy.deepcopy(player_memory)
+            replay_stacks = list(hand_start_stacks)
+            _, replay_actions, replay_stacks = play_hand(
+                replay_rng,
+                hand_number,
+                dealer,
+                replay_stacks,
+                replay_memory,
+                replay_actions=plan,
+            )
+            if len(replay_actions) <= decision_id:
+                continue
+            prefix_keys = ("stage", "player", "action", "paid", "is_bluff_attempt")
+            if any(
+                old[key] != new[key]
+                for old, new in zip(action_records[:decision_id], replay_actions[:decision_id])
+                for key in prefix_keys
+            ):
+                continue
+            intervention = replay_actions[decision_id]
+            if (
+                (intervention["player"], intervention["stage"]) != (record["player"], record["stage"])
+                or (intervention["action"], intervention["paid"]) == (record["action"], record["paid"])
+            ):
+                continue
+            player_index = next(
+                (index for index, player in enumerate(PLAYERS) if player.name == record.get("player")),
+                None,
+            )
+            if player_index is None:
+                continue
+            counterfactual_delta = float(replay_stacks[player_index] - hand_start_stacks[player_index])
+            results.append({
+                "hand": hand_number,
+                "decision_id": decision_id,
+                "player": record.get("player"),
+                "player_label": record.get("player_label"),
+                "actual_family": record["chosen_family"],
+                "counterfactual_family": alternative,
+                "actual_delta": actual_deltas[player_index],
+                "counterfactual_delta": counterfactual_delta,
+                "regret": float(max(0.0, counterfactual_delta - actual_deltas[player_index])),
+            })
+    return results
+
+
 def simulate(seed=SEED, max_hands=MAX_HANDS_PER_GAME):
     rng = np.random.default_rng(seed)
     stacks = [STARTING_STACK] * len(PLAYERS)
@@ -2075,7 +2362,9 @@ def simulate(seed=SEED, max_hands=MAX_HANDS_PER_GAME):
                     "stack": stacks[i],
                 }
             )
-        dealer = (dealer + 1) % len(PLAYERS)
+        next_button = next_active_seat(dealer, stacks)
+        if next_button is not None:
+            dealer = next_button
 
     return pd.DataFrame(all_hands), pd.DataFrame(all_actions), pd.DataFrame(stack_records)
 
