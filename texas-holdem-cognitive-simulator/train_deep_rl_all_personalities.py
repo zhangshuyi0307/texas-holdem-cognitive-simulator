@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -9,7 +8,6 @@ import numpy as np
 import pandas as pd
 
 import deep_rl_policy as deep
-import cognitive_rl_policy as cognitive
 import simulate_texas_holdem_300_repetitions as continuous
 import simulate_texas_holdem_four_players as holdem
 
@@ -25,17 +23,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--games", type=int, default=300)
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT)
-    parser.add_argument("--cognitive", action="store_true", help="Use GRU memory, consequence prediction and latent rollouts.")
-    parser.add_argument("--pretrained", default="", help="Optional cognitive policy checkpoint to load before RL.")
-    parser.add_argument("--rollout-steps", type=int, default=3)
-    parser.add_argument("--rollout-weight", type=float, default=0.20)
-    parser.add_argument("--prior-anchor-start", type=float, default=0.08)
-    parser.add_argument("--prior-anchor-end", type=float, default=0.02)
-    parser.add_argument("--diversity-weight", type=float, default=0.05)
-    parser.add_argument("--diversity-margin", type=float, default=0.03)
-    parser.add_argument("--counterfactual-decisions", type=int, default=4)
-    parser.add_argument("--counterfactual-alternatives", type=int, default=2)
-    parser.add_argument("--planning-cost", type=float, default=0.01)
     return parser.parse_args()
 
 
@@ -66,28 +53,17 @@ def run_one_session(engine: deep.SharedPersonalityPolicy, n_games: int, seed: in
     controllers = [engine.controller(name) for name in PLAYER_NAMES]
     for index, controller in enumerate(controllers):
         memory[index]["deep_controller"] = controller
-        memory[index]["subjective_regret_only"] = True
     engine.evaluation_mode = not training
-    cognitive_run = isinstance(engine, cognitive.CognitiveSharedPersonalityPolicy)
-    if cognitive_run:
-        engine.begin_episode(seed)
-    else:
-        engine.begin_episode()
+    engine.begin_episode()
     dealer = 0
     session_hand = 0
     action_rows, stack_rows, game_rows, rebuy_rows = [], [], [], []
     initial_buyins(rebuy_rows)
-    pending_rebuy_cost = np.zeros(len(holdem.PLAYERS))
-    player_indices = {name: i for i, name in enumerate(PLAYER_NAMES)}
 
     for game_number in range(1, n_games + 1):
-        previous_rebuy_count = len(rebuy_rows)
         continuous.handle_rebuys_before_game(
             game_number, stacks, total_costs, memory, rng, rebuy_rows
         )
-        for row in rebuy_rows[previous_rebuy_count:]:
-            if row["cost"] > 0:
-                pending_rebuy_cost[player_indices[row["player"]]] += row["cost"]
         start_stacks = stacks[:]
         target_remaining = continuous.target_remaining_for_game(game_number)
         hands_in_game = 0
@@ -97,54 +73,10 @@ def run_one_session(engine: deep.SharedPersonalityPolicy, n_games: int, seed: in
         ):
             hands_in_game += 1
             session_hand += 1
-            hand_start_stacks = stacks[:]
-            replay_enabled = cognitive_run and engine.replay_decisions > 0 and engine.replay_alternatives > 0
-            if replay_enabled:
-                hand_rng_state = copy.deepcopy(rng.bit_generator.state)
-                hand_memory_snapshot = copy.deepcopy([
-                    {key: value for key, value in item.items() if key != "deep_controller"}
-                    for item in memory
-                ])
-            if hasattr(engine, "begin_hand"):
-                engine.begin_hand()
             blind_hand_number = hands_in_game + continuous.blind_offset_for_stacks(stacks)
             _, actions, stacks = holdem.play_hand(
                 rng, blind_hand_number, dealer, stacks, memory
             )
-            counterfactuals = []
-            if replay_enabled and actions:
-                counterfactuals = holdem.counterfactual_hand_branches(
-                    hand_rng_state,
-                    blind_hand_number,
-                    dealer,
-                    hand_start_stacks,
-                    stacks[:],
-                    hand_memory_snapshot,
-                    actions,
-                    max_decisions=engine.replay_decisions,
-                    max_alternatives=engine.replay_alternatives,
-                )
-            if training or cognitive_run:
-                hand_rewards, experienced = {}, {}
-                for player in {player_indices[row["player"]] for row in actions}:
-                    profile = deep.PERSONALITY_REWARD_PROFILES[PLAYER_NAMES[player]]
-                    delta = (stacks[player] - hand_start_stacks[player]) / continuous.BUYIN_CHIPS
-                    rebuy = pending_rebuy_cost[player] / continuous.BUYIN_COST
-                    stack_change = np.log1p(stacks[player] / continuous.BUYIN_CHIPS) - np.log1p(
-                        hand_start_stacks[player] / continuous.BUYIN_CHIPS
-                    )
-                    hand_rewards[player] = float(np.tanh(
-                        profile["net"] * delta - profile["rebuy"] * rebuy + profile["stack"] * stack_change
-                    ))
-                    experienced[player] = float(np.tanh(delta))
-                    pending_rebuy_cost[player] = 0
-                if cognitive_run:
-                    engine.finish_hand_rewards(hand_rewards, actions, experienced_rewards=experienced)
-                else:
-                    engine.finish_hand_rewards(hand_rewards)
-            branches_by_decision = {}
-            for branch in counterfactuals:
-                branches_by_decision.setdefault(branch["decision_id"], []).append(branch["regret"])
             for record in actions:
                 enriched = record.copy()
                 record_player = next(
@@ -157,10 +89,6 @@ def run_one_session(engine: deep.SharedPersonalityPolicy, n_games: int, seed: in
                     "session_hand": session_hand,
                     "plot_label": holdem.PLAYERS[record_player].plot_label,
                 })
-                if cognitive_run:
-                    regrets = branches_by_decision.get(record["decision_id"], [])
-                    enriched["offline_replay_branches"] = len(regrets)
-                    enriched["offline_replay_best_regret_chips"] = max(regrets) if regrets else np.nan
                 action_rows.append(enriched)
             for player, config in enumerate(holdem.PLAYERS):
                 stack_rows.append(
@@ -221,10 +149,6 @@ def run_one_session(engine: deep.SharedPersonalityPolicy, n_games: int, seed: in
                 "policy_loss": report.policy_loss if report else np.nan,
                 "value_loss": report.value_loss if report else np.nan,
                 "entropy": report.entropy if report else np.nan,
-                "prior_anchor_loss": report.prior_anchor_loss if report else np.nan,
-                "diversity_loss": report.diversity_loss if report else np.nan,
-                "transition_loss": report.transition_loss if report else np.nan,
-                "consequence_loss": report.consequence_loss if report else np.nan,
             }
         )
     return (
@@ -280,37 +204,9 @@ def plot_results(financials: pd.DataFrame, actions: pd.DataFrame, output: Path) 
 
 def main() -> None:
     args = parse_args()
-    if not 0 <= args.rollout_steps <= 4 or min(
-        args.planning_cost, args.counterfactual_decisions, args.counterfactual_alternatives
-    ) < 0:
-        raise SystemExit("Use --rollout-steps 0..4 and non-negative planning cost and replay limits.")
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    if args.cognitive:
-        engine = cognitive.CognitiveSharedPersonalityPolicy(
-            PLAYER_NAMES,
-            rollout_steps=args.rollout_steps,
-            rollout_weight=args.rollout_weight,
-            seed=args.seed,
-            prior_anchor_start=args.prior_anchor_start,
-            prior_anchor_end=args.prior_anchor_end,
-            diversity_coefficient=args.diversity_weight,
-            diversity_margin=args.diversity_margin,
-        )
-        if args.pretrained:
-            engine.load(args.pretrained)
-        engine.planning_cost = args.planning_cost
-        engine.replay_decisions = args.counterfactual_decisions
-        engine.replay_alternatives = args.counterfactual_alternatives
-    else:
-        engine = deep.SharedPersonalityPolicy(
-            PLAYER_NAMES,
-            seed=args.seed,
-            prior_anchor_start=args.prior_anchor_start,
-            prior_anchor_end=args.prior_anchor_end,
-            diversity_coefficient=args.diversity_weight,
-            diversity_margin=args.diversity_margin,
-        )
+    engine = deep.SharedPersonalityPolicy(PLAYER_NAMES, seed=args.seed)
     financial_rows, action_rows, stack_rows, game_rows, rebuy_rows = [], [], [], [], []
 
     for session in range(1, args.train_sessions + 1):

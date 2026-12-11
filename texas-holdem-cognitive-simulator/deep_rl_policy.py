@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import functional as F
 from torch.distributions import Categorical
 
 
@@ -69,10 +68,6 @@ class UpdateReport:
     entropy: float
     reward: float
     decisions: int
-    prior_anchor_loss: float = 0.0
-    diversity_loss: float = 0.0
-    transition_loss: float = 0.0
-    consequence_loss: float = 0.0
 
 
 class DeepCorrectionPolicy:
@@ -253,49 +248,6 @@ PERSONALITY_REWARD_PROFILES = {
 }
 
 
-def prior_anchor_loss(logits: torch.Tensor, personality_name: str) -> torch.Tensor:
-    """Keep each head softly aligned with its personality prior."""
-    prior = torch.as_tensor(
-        PERSONALITY_PRIORS.get(personality_name, [0.0] * len(ACTION_FAMILIES)),
-        dtype=logits.dtype,
-        device=logits.device,
-    )
-    target = torch.softmax(prior, dim=-1).expand_as(logits)
-    return F.kl_div(
-        torch.log_softmax(logits, dim=-1),
-        target,
-        reduction="batchmean",
-    )
-
-
-def personality_diversity_loss(
-    model: nn.Module,
-    hidden_states: torch.Tensor,
-    n_personalities: int,
-    margin: float = 0.03,
-) -> torch.Tensor:
-    """Penalize policy heads only when their action distributions are too similar."""
-    if n_personalities < 2 or hidden_states.numel() == 0:
-        return hidden_states.new_zeros(())
-
-    probabilities = [
-        torch.softmax(model.policy_heads[index](hidden_states), dim=-1)
-        for index in range(n_personalities)
-    ]
-    losses = []
-    for left in range(n_personalities):
-        for right in range(left + 1, n_personalities):
-            p = probabilities[left].clamp_min(1e-7)
-            q = probabilities[right].clamp_min(1e-7)
-            midpoint = ((p + q) / 2.0).clamp_min(1e-7)
-            js = 0.5 * (
-                (p * (p.log() - midpoint.log())).sum(dim=-1)
-                + (q * (q.log() - midpoint.log())).sum(dim=-1)
-            )
-            losses.append(F.relu(margin - js).pow(2).mean())
-    return torch.stack(losses).mean()
-
-
 class SharedPersonalityActorCritic(nn.Module):
     """Shared state encoder with one policy/value head per personality."""
 
@@ -332,10 +284,6 @@ class SharedPersonalityPolicy:
         neural_scale_start: float = 0.35,
         neural_scale_end: float = 0.75,
         entropy_coefficient: float = 0.01,
-        prior_anchor_start: float = 0.08,
-        prior_anchor_end: float = 0.02,
-        diversity_coefficient: float = 0.05,
-        diversity_margin: float = 0.03,
         seed: int = 20261209,
     ) -> None:
         torch.manual_seed(seed)
@@ -351,14 +299,9 @@ class SharedPersonalityPolicy:
         self.neural_scale_start = neural_scale_start
         self.neural_scale_end = neural_scale_end
         self.entropy_coefficient = entropy_coefficient
-        self.prior_anchor_start = prior_anchor_start
-        self.prior_anchor_end = prior_anchor_end
-        self.diversity_coefficient = diversity_coefficient
-        self.diversity_margin = diversity_margin
         self.training_updates = 0
         self.evaluation_mode = False
         self.trajectories = [[] for _ in self.personality_names]
-        self.last_reports = {}
 
     def controller(self, personality_name: str):
         return PersonalityController(self, self.personality_indices[personality_name], personality_name)
@@ -366,24 +309,12 @@ class SharedPersonalityPolicy:
     def begin_episode(self) -> None:
         for trajectory in self.trajectories:
             trajectory.clear()
-        self.last_reports = {}
-
-    def begin_hand(self) -> None:
-        """Keep the standard model's hand-level update interface aligned."""
-        return None
 
     def schedule(self) -> tuple[float, float]:
         progress = min(1.0, self.training_updates / self.prior_anneal_updates)
         prior_weight = self.prior_start + (self.prior_end - self.prior_start) * progress
         neural_scale = self.neural_scale_start + (self.neural_scale_end - self.neural_scale_start) * progress
         return float(prior_weight), float(neural_scale)
-
-    def prior_anchor_coefficient(self) -> float:
-        progress = min(1.0, self.training_updates / self.prior_anneal_updates)
-        return float(
-            self.prior_anchor_start
-            + (self.prior_anchor_end - self.prior_anchor_start) * progress
-        )
 
     def choose(
         self,
@@ -397,9 +328,7 @@ class SharedPersonalityPolicy:
         observation = torch.as_tensor(
             observation_vector(features), dtype=torch.float32
         ).unsqueeze(0)
-        hidden = self.model.body(observation)
-        neural_logits = self.model.policy_heads[personality_index](hidden)
-        value = self.model.value_heads[personality_index](hidden).squeeze(-1)
+        neural_logits, value = self.model(observation, personality_index)
         base = torch.tensor(
             [float(base_values.get(family, -10.0)) for family in ACTION_FAMILIES],
             dtype=torch.float32,
@@ -425,13 +354,7 @@ class SharedPersonalityPolicy:
         entropy = distribution.entropy().squeeze(0)
         if not self.evaluation_mode:
             self.trajectories[personality_index].append(
-                (
-                    log_probability,
-                    value.squeeze(0),
-                    entropy,
-                    neural_logits,
-                    hidden.detach(),
-                )
+                (log_probability, value.squeeze(0), entropy)
             )
         info = {
             "deep_policy_used": 1.0,
@@ -453,7 +376,6 @@ class SharedPersonalityPolicy:
         log_probs = torch.stack([item[0] for item in trajectory])
         values = torch.stack([item[1] for item in trajectory])
         entropies = torch.stack([item[2] for item in trajectory])
-        logits = torch.cat([item[3] for item in trajectory], dim=0)
         returns = torch.full_like(values, reward)
         advantages = returns - values.detach()
         if len(advantages) > 1:
@@ -461,13 +383,7 @@ class SharedPersonalityPolicy:
         policy_loss = -(log_probs * advantages).mean()
         value_loss = 0.5 * (values - returns).pow(2).mean()
         entropy = entropies.mean()
-        anchor_loss = prior_anchor_loss(logits, self.personality_names[personality_index])
-        loss = (
-            policy_loss
-            + value_loss
-            + self.prior_anchor_coefficient() * anchor_loss
-            - self.entropy_coefficient * entropy
-        )
+        loss = policy_loss + value_loss - self.entropy_coefficient * entropy
         self.optimizer.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -479,9 +395,7 @@ class SharedPersonalityPolicy:
             entropy=float(entropy.item()),
             reward=reward,
             decisions=len(trajectory),
-            prior_anchor_loss=float(anchor_loss.item()),
         )
-        self.last_reports[personality_index] = report
         self.training_updates += 1
         trajectory.clear()
         return report
@@ -496,7 +410,6 @@ class SharedPersonalityPolicy:
             log_probs = torch.stack([item[0] for item in trajectory])
             values = torch.stack([item[1] for item in trajectory])
             entropies = torch.stack([item[2] for item in trajectory])
-            logits = torch.cat([item[3] for item in trajectory], dim=0)
             returns = torch.full_like(values, reward)
             advantages = returns - values.detach()
             if len(advantages) > 1:
@@ -504,66 +417,30 @@ class SharedPersonalityPolicy:
             policy_loss = -(log_probs * advantages).mean()
             value_loss = 0.5 * (values - returns).pow(2).mean()
             entropy = entropies.mean()
-            anchor_loss = prior_anchor_loss(logits, self.personality_names[personality_index])
-            loss = (
-                policy_loss
-                + value_loss
-                + self.prior_anchor_coefficient() * anchor_loss
-                - self.entropy_coefficient * entropy
-            )
+            loss = policy_loss + value_loss - self.entropy_coefficient * entropy
             active.append(
-                (
-                    personality_index,
-                    reward,
-                    loss,
-                    policy_loss,
-                    value_loss,
-                    entropy,
-                    anchor_loss,
-                    len(trajectory),
-                )
+                (personality_index, reward, loss, policy_loss, value_loss, entropy, len(trajectory))
             )
         if not active:
-            return dict(self.last_reports)
-        hidden_samples = torch.cat(
-            [item[4] for _, trajectory in enumerate(self.trajectories) if trajectory for item in trajectory],
-            dim=0,
-        )
-        if len(hidden_samples) > 64:
-            hidden_samples = hidden_samples[:: max(1, len(hidden_samples) // 64)][:64]
-        diversity = personality_diversity_loss(
-            self.model,
-            hidden_samples,
-            len(self.personality_names),
-            self.diversity_margin,
-        )
+            return {}
         total_loss = sum(item[2] for item in active) / len(active)
-        total_loss = total_loss + self.diversity_coefficient * diversity
         self.optimizer.zero_grad()
         total_loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
         reports = {}
-        for personality_index, reward, loss, policy_loss, value_loss, entropy, anchor_loss, decisions in active:
-            report = UpdateReport(
+        for personality_index, reward, loss, policy_loss, value_loss, entropy, decisions in active:
+            reports[personality_index] = UpdateReport(
                 loss=float(loss.item()),
                 policy_loss=float(policy_loss.item()),
                 value_loss=float(value_loss.item()),
                 entropy=float(entropy.item()),
                 reward=reward,
                 decisions=decisions,
-                prior_anchor_loss=float(anchor_loss.item()),
-                diversity_loss=float(diversity.item()),
             )
-            reports[personality_index] = report
-            self.last_reports[personality_index] = report
             self.trajectories[personality_index].clear()
         self.training_updates += 1
         return reports
-
-    def finish_hand_rewards(self, normalized_rewards: dict[int, float]) -> dict[int, UpdateReport]:
-        """Use the same hand-level reward schedule as the cognitive model."""
-        return self.finish_episodes(normalized_rewards)
 
     def personality_reward(
         self,

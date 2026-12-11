@@ -246,13 +246,8 @@ def complete_game_summary(game_number, start_stacks, end_stacks, total_costs, ha
     }
 
 
-def run_continuous_session(
-    n_games=N_GAMES,
-    seed=BASE_SEED,
-    show_plots=True,
-    output_dir="outputs_300_repetitions_standard_rules",
-):
-    os.makedirs(output_dir, exist_ok=True)
+def run_continuous_session(n_games=N_GAMES, seed=BASE_SEED, show_plots=True):
+    os.makedirs("outputs_300_repetitions", exist_ok=True)
     rng = np.random.default_rng(seed)
     n_players = len(holdem.PLAYERS)
     stacks = [BUYIN_CHIPS] * n_players
@@ -330,9 +325,7 @@ def run_continuous_session(
                         "net_income": stacks[player] - total_costs[player],
                     }
                 )
-            next_button = holdem.next_active_seat(dealer, stacks)
-            if next_button is not None:
-                dealer = next_button
+            dealer = (dealer + 1) % n_players
 
         game_summaries.append(
             complete_game_summary(
@@ -383,15 +376,15 @@ def run_continuous_session(
     financials["net_income_rank"] = financials["net_income"].rank(method="min", ascending=False).astype(int)
     financials = financials.sort_values(["net_income", "final_chips"], ascending=False)
 
-    hands_df.to_csv(os.path.join(output_dir, "texas_holdem_continuous_hands.csv"), index=False)
-    actions_df.to_csv(os.path.join(output_dir, "texas_holdem_continuous_actions.csv"), index=False)
-    stacks_df.to_csv(os.path.join(output_dir, "texas_holdem_continuous_stack_traces.csv"), index=False)
-    games_df.to_csv(os.path.join(output_dir, "texas_holdem_continuous_games.csv"), index=False)
-    rebuys_df.to_csv(os.path.join(output_dir, "texas_holdem_continuous_rebuys.csv"), index=False)
-    financials.to_csv(os.path.join(output_dir, "texas_holdem_continuous_financials.csv"), index=False)
-    financials.to_csv(os.path.join(output_dir, "texas_holdem_300_group_summary.csv"), index=False)
-    games_df.to_csv(os.path.join(output_dir, "texas_holdem_300_game_summary.csv"), index=False)
-    stacks_df.to_csv(os.path.join(output_dir, "texas_holdem_300_stack_traces.csv"), index=False)
+    hands_df.to_csv("outputs_300_repetitions/texas_holdem_continuous_hands.csv", index=False)
+    actions_df.to_csv("outputs_300_repetitions/texas_holdem_continuous_actions.csv", index=False)
+    stacks_df.to_csv("outputs_300_repetitions/texas_holdem_continuous_stack_traces.csv", index=False)
+    games_df.to_csv("outputs_300_repetitions/texas_holdem_continuous_games.csv", index=False)
+    rebuys_df.to_csv("outputs_300_repetitions/texas_holdem_continuous_rebuys.csv", index=False)
+    financials.to_csv("outputs_300_repetitions/texas_holdem_continuous_financials.csv", index=False)
+    financials.to_csv("outputs_300_repetitions/texas_holdem_300_group_summary.csv", index=False)
+    games_df.to_csv("outputs_300_repetitions/texas_holdem_300_game_summary.csv", index=False)
+    stacks_df.to_csv("outputs_300_repetitions/texas_holdem_300_stack_traces.csv", index=False)
 
     print(f"\nContinuous {n_games}-game financial summary:")
     print(
@@ -421,7 +414,7 @@ def run_continuous_session(
     )
 
     if show_plots:
-        plot_continuous_results(financials, stacks_df, rebuys_df, games_df, output_dir)
+        plot_continuous_results(financials, stacks_df, rebuys_df, games_df)
 
     return {
         "hands": hands_df,
@@ -433,13 +426,7 @@ def run_continuous_session(
     }
 
 
-def plot_continuous_results(
-    financials,
-    stacks_df,
-    rebuys_df,
-    games_df,
-    output_dir="outputs_300_repetitions_standard_rules",
-):
+def plot_continuous_results(financials, stacks_df, rebuys_df, games_df):
     order = financials.sort_values("net_income", ascending=False)["plot_label"].tolist()
     plot_financials = financials.set_index("plot_label").loc[order].reset_index()
     y_pos = np.arange(len(plot_financials))
@@ -471,7 +458,7 @@ def plot_continuous_results(
     axes[1, 1].set_yticks(y_pos, plot_financials["plot_label"])
     axes[1, 1].invert_yaxis()
 
-    fig.savefig(os.path.join(output_dir, "texas_holdem_continuous_financial_summary.png"), dpi=200)
+    fig.savefig("outputs_300_repetitions/texas_holdem_continuous_financial_summary.png", dpi=200)
 
     fig2, ax = plt.subplots(figsize=(11, 5))
     if not stacks_df.empty:
@@ -488,7 +475,7 @@ def plot_continuous_results(
     ax.set_xlabel("Game")
     ax.set_ylabel("Net income")
     ax.legend(fontsize=8)
-    fig2.savefig(os.path.join(output_dir, "texas_holdem_continuous_net_income_trajectory.png"), dpi=200)
+    fig2.savefig("outputs_300_repetitions/texas_holdem_continuous_net_income_trajectory.png", dpi=200)
 
     plt.show()
 
